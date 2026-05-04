@@ -12,7 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import asyncio
+import os
 import random
+from dataclasses import dataclass, field
 from typing import Any, Optional
 
 import hydra
@@ -20,7 +22,7 @@ import numpy as np
 import ray
 import torch
 import torch.nn.functional as F
-from omegaconf import DictConfig, OmegaConf
+from omegaconf import DictConfig, MISSING, OmegaConf
 from pydantic import BaseModel, ConfigDict
 from tensordict import TensorDict
 
@@ -35,7 +37,11 @@ from verl.experimental.agent_loop.utils import resolve_config_path
 from verl.protocol import DataProto
 from verl.utils.config import omega_conf_to_dataclass
 from verl.utils.dataset.rl_dataset import get_dataset_class
+from verl.utils.fs import copy_to_local
+from verl.utils.import_utils import import_external_libs
+from verl.utils import hf_processor, hf_tokenizer
 from verl.workers.config import DiffusionModelConfig, DiffusionRolloutConfig
+from verl.base_config import BaseConfig
 
 
 class DiffusionAgentLoopOutput(BaseModel):
@@ -82,6 +88,82 @@ class _InternalDiffusionAgentLoopOutput(DiffusionAgentLoopOutput):
     """Extra fields for dynamic addition."""
 
 
+@dataclass
+class _OmniMultiStageAgentModelConfig(BaseConfig):
+    """Lightweight model config for stage-config driven Omni diffusion rollouts.
+
+    Alpamayo-style vLLM-Omni multistage rollouts do not expose a top-level
+    diffusers `model_index.json`, so verl's `DiffusionModelConfig` cannot be
+    used directly. This config only loads the tokenizer/processor surfaces that
+    the agent-loop worker needs.
+    """
+
+    _mutable_fields = {
+        "model_type",
+        "tokenizer_path",
+        "tokenizer",
+        "processor",
+        "local_path",
+        "local_tokenizer_path",
+        "architecture",
+    }
+
+    path: str = MISSING
+    architecture: Optional[str] = None
+    local_path: Optional[str] = None
+    tokenizer_path: Optional[str] = None
+    local_tokenizer_path: Optional[str] = None
+    model_type: str = "diffusion_model"
+    load_tokenizer: bool = True
+    tokenizer: Any = None
+    processor: Any = None
+    use_shm: bool = False
+    trust_remote_code: bool = False
+    custom_chat_template: Optional[str] = None
+    external_lib: Optional[str] = None
+    enable_gradient_checkpointing: bool = True
+    lora_rank: int = 0
+    lora_alpha: int = 64
+    lora_init_weights: str = "gaussian"
+    target_modules: Optional[Any] = "all-linear"
+    target_parameters: Optional[list[str]] = None
+    exclude_modules: Optional[str] = None
+    lora_adapter_path: Optional[str] = None
+    lora: dict[str, Any] = field(default_factory=dict)
+    height: int = 512
+    width: int = 512
+    num_inference_steps: int = 10
+    extra_configs: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self):
+        import_external_libs(self.external_lib)
+        if self.tokenizer_path is None:
+            candidate = os.path.join(self.path, "tokenizer")
+            self.tokenizer_path = candidate if os.path.exists(candidate) else self.path
+        self.local_path = copy_to_local(self.path, use_shm=self.use_shm)
+
+        if self.load_tokenizer:
+            try:
+                from vllm_omni.model_executor.stage_input_processors.alpamayo1_5 import (
+                    build_alpamayo_stage0_tokenizer,
+                )
+
+                self.tokenizer = build_alpamayo_stage0_tokenizer(self.path)
+                self.local_tokenizer_path = self.tokenizer_path
+            except Exception:
+                self.local_tokenizer_path = copy_to_local(self.tokenizer_path, use_shm=self.use_shm)
+                self.tokenizer = hf_tokenizer(
+                    self.local_tokenizer_path,
+                    trust_remote_code=self.trust_remote_code,
+                    use_fast=True,
+                )
+            processor_path = os.path.join(self.local_path, "processor")
+            if os.path.exists(processor_path):
+                self.processor = hf_processor(processor_path, trust_remote_code=self.trust_remote_code)
+            else:
+                self.processor = None
+
+
 class DiffusionAgentLoopWorker:
     """Diffusion Agent loop worker takes a batch of messages and run each message in an agent loop.
 
@@ -106,7 +188,13 @@ class DiffusionAgentLoopWorker:
         self.config = config
         rollout_config, model_config = _get_rollout_and_model_config(config)
         self.rollout_config: DiffusionRolloutConfig = omega_conf_to_dataclass(rollout_config)
-        self.model_config: DiffusionModelConfig = omega_conf_to_dataclass(model_config)
+        if self.rollout_config.name == "vllm_omni_multistage":
+            self.model_config = omega_conf_to_dataclass(
+                model_config,
+                dataclass_type=_OmniMultiStageAgentModelConfig,
+            )
+        else:
+            self.model_config = omega_conf_to_dataclass(model_config)
 
         if not hasattr(self, "server_manager"):
             self.server_manager = AsyncLLMServerManager(

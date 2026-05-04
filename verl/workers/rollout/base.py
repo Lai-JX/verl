@@ -13,17 +13,99 @@
 # limitations under the License.
 
 import importlib
+import os
 from abc import ABC, abstractmethod
-from typing import Generator
+from dataclasses import dataclass, field
+from typing import Any, Generator, Optional
 
 import torch
+from omegaconf import MISSING
 from torch.distributed.device_mesh import DeviceMesh
 
 from verl import DataProto
+from verl.base_config import BaseConfig
 from verl.utils.config import omega_conf_to_dataclass
+from verl.utils.fs import copy_to_local
+from verl.utils.import_utils import import_external_libs
+from verl.utils import hf_processor, hf_tokenizer
 from verl.workers.config import DiffusionModelConfig, HFModelConfig, RolloutConfig
 
 __all__ = ["BaseRollout"]
+
+
+@dataclass
+class _OmniMultiStageRolloutModelConfig(BaseConfig):
+    """Lightweight model config for stage-config driven vLLM-Omni rollouts.
+
+    Alpamayo-style multistage Omni models are described by a stage YAML and do
+    not expose a top-level diffusers `model_index.json`, so the standard
+    `DiffusionModelConfig` cannot be used here.
+    """
+
+    _mutable_fields = {
+        "model_type",
+        "tokenizer_path",
+        "tokenizer",
+        "processor",
+        "local_path",
+        "local_tokenizer_path",
+        "architecture",
+    }
+
+    path: str = MISSING
+    architecture: Optional[str] = None
+    local_path: Optional[str] = None
+    tokenizer_path: Optional[str] = None
+    local_tokenizer_path: Optional[str] = None
+    model_type: str = "diffusion_model"
+    load_tokenizer: bool = True
+    tokenizer: Any = None
+    processor: Any = None
+    use_shm: bool = False
+    trust_remote_code: bool = False
+    custom_chat_template: Optional[str] = None
+    external_lib: Optional[str] = None
+    enable_gradient_checkpointing: bool = True
+    lora_rank: int = 0
+    lora_alpha: int = 64
+    lora_init_weights: str = "gaussian"
+    target_modules: Optional[Any] = "all-linear"
+    target_parameters: Optional[list[str]] = None
+    exclude_modules: Optional[str] = None
+    lora_adapter_path: Optional[str] = None
+    lora: dict[str, Any] = field(default_factory=dict)
+    height: int = 512
+    width: int = 512
+    num_inference_steps: int = 10
+    extra_configs: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self):
+        import_external_libs(self.external_lib)
+        if self.tokenizer_path is None:
+            candidate = os.path.join(self.path, "tokenizer")
+            self.tokenizer_path = candidate if os.path.exists(candidate) else self.path
+        self.local_path = copy_to_local(self.path, use_shm=self.use_shm)
+
+        if self.load_tokenizer:
+            try:
+                from vllm_omni.model_executor.stage_input_processors.alpamayo1_5 import (
+                    build_alpamayo_stage0_tokenizer,
+                )
+
+                self.tokenizer = build_alpamayo_stage0_tokenizer(self.path)
+                self.local_tokenizer_path = self.tokenizer_path
+            except Exception:
+                self.local_tokenizer_path = copy_to_local(self.tokenizer_path, use_shm=self.use_shm)
+                self.tokenizer = hf_tokenizer(
+                    self.local_tokenizer_path,
+                    trust_remote_code=self.trust_remote_code,
+                    use_fast=True,
+                )
+            processor_path = os.path.join(self.local_path, "processor")
+            if os.path.exists(processor_path):
+                self.processor = hf_processor(processor_path, trust_remote_code=self.trust_remote_code)
+            else:
+                self.processor = None
 
 
 class BaseRollout(ABC):
@@ -38,7 +120,13 @@ class BaseRollout(ABC):
         **kwargs,
     ):
         self.config = omega_conf_to_dataclass(config)
-        self.model_config: HFModelConfig | DiffusionModelConfig = omega_conf_to_dataclass(model_config)
+        if self.config.name == "vllm_omni_multistage":
+            self.model_config = omega_conf_to_dataclass(
+                model_config,
+                dataclass_type=_OmniMultiStageRolloutModelConfig,
+            )
+        else:
+            self.model_config = omega_conf_to_dataclass(model_config)
         self.device_mesh = device_mesh
 
     @abstractmethod
@@ -83,6 +171,7 @@ class BaseRollout(ABC):
 _ROLLOUT_REGISTRY = {
     ("vllm", "async"): "verl.workers.rollout.vllm_rollout.ServerAdapter",
     ("vllm_omni", "async"): "verl.workers.rollout.vllm_rollout.ServerAdapter",
+    ("vllm_omni_multistage", "async"): "verl.workers.rollout.vllm_rollout.ServerAdapter",
     ("sglang", "async"): "verl.workers.rollout.sglang_rollout.sglang_rollout.ServerAdapter",
     ("trtllm", "async"): "verl.workers.rollout.trtllm_rollout.trtllm_rollout.ServerAdapter",
 }

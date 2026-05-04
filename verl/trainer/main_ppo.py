@@ -379,7 +379,7 @@ class TaskRunner:
             processor=processor,
             role_worker_mapping=self.role_worker_mapping,
             resource_pool_manager=resource_pool_manager,
-            ray_worker_group_cls=ray_worker_group_cls,
+            ray_worker_group_cls=ray_worker_group_cls,      # RayWorkerGroup
             train_dataset=train_dataset,
             val_dataset=val_dataset,
             collate_fn=collate_fn,

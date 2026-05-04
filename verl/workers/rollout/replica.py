@@ -335,6 +335,15 @@ def _load_vllm_omni():
     return vLLMOmniReplica
 
 
+def _load_vllm_omni_multistage():
+    try:
+        from verl.workers.rollout.vllm_rollout.vllm_omni_multistage_server import vLLMOmniMultiStageReplica
+    except ImportError as err:
+        raise ImportError("vllm-omni multistage rollout requires vllm-omni to be installed.") from err
+
+    return vLLMOmniMultiStageReplica
+
+
 def _load_sglang():
     os.environ["SGLANG_USE_CPU_ENGINE"] = "1"
 
@@ -390,6 +399,7 @@ RolloutReplicaRegistry.register("vllm", _load_vllm)
 RolloutReplicaRegistry.register("sglang", _load_sglang)
 RolloutReplicaRegistry.register("trtllm", _load_trtllm)
 RolloutReplicaRegistry.register("vllm_omni", _load_vllm_omni)
+RolloutReplicaRegistry.register("vllm_omni_multistage", _load_vllm_omni_multistage)
 
 
 # Original function for backward compatibility
